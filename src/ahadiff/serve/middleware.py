@@ -18,7 +18,15 @@ if TYPE_CHECKING:
     from starlette.middleware.base import RequestResponseEndpoint
     from starlette.requests import Request
 
-_ALLOWED_HOSTS = {"localhost", "127.0.0.1", "::1"}
+_ALLOWED_HOSTS = {"localhost", "127.0.0.1", "::1", "agidiff.aiclawonline.website"}
+_EXTERNAL_PROXY_HOSTS = {"agidiff.aiclawonline.website"}
+
+
+def _is_external_proxy_request(request: Request) -> bool:
+    """Check if request comes through our trusted reverse proxy."""
+    host = request.headers.get("host", "")
+    hostname, _ = _split_host_port(host)
+    return hostname in _EXTERNAL_PROXY_HOSTS
 _MAX_BODY_BYTES = 1_048_576  # 1 MiB
 _WRITE_GUARD_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 _JSON_BODY_METHODS = {"POST", "PUT", "PATCH"}
@@ -55,6 +63,22 @@ class LoopbackGuardMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
         state = getattr(request.app.state, "ahadiff", None)
         expected_port = _expected_port(state)
+        if _is_external_proxy_request(request):
+            # Request comes through a trusted reverse proxy (Nginx + Cloudflare).
+            # Skip loopback guard; security is enforced at the edge.
+            origin = request.headers.get("origin")
+            cors_origin = origin  # Trust the edge-proxied origin
+            if _is_cors_preflight(request):
+                response = Response(status_code=204)
+                _apply_cors_headers(response, cors_origin or "")
+                response.headers["Access-Control-Allow-Methods"] = _CORS_ALLOW_METHODS
+                response.headers["Access-Control-Allow-Headers"] = _CORS_ALLOW_HEADERS
+                response.headers["Access-Control-Max-Age"] = _CORS_MAX_AGE_SECONDS
+                return _apply_security_headers(response)
+            response = await call_next(request)
+            if cors_origin is not None:
+                _apply_cors_headers(response, cors_origin)
+            return _apply_security_headers(response)
         if _has_proxy_trace_headers(request):
             return _error_response(ErrorCode.INPUT_BAD_FIELD, "proxy_headers_not_allowed")
         if not _is_allowed_host(request.headers.get("host", ""), expected_port=expected_port):
